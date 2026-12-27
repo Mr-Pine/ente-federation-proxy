@@ -1,0 +1,13 @@
+[package]
+name = "ente-federation-proxy"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+ente-core        = { git = "https://github.com/ente-io/ente", rev = "8e0463a5c0d2599ba586c58e2105f30a7b7f33d7" }
+ente-accounts    = { git = "https://github.com/ente-io/ente", rev = "8e0463a5c0d2599ba586c58e2105f30a7b7f33d7" }
+ente-collections = { git = "https://github.com/ente-io/ente", rev = "8e0463a5c0d2599ba586c58e2105f30a7b7f33d7" }
+ente-photos      = { git = "https://github.com/ente-io/ente", rev = "8e0463a5c0d2599ba586c58e2105f30a7b7f33d7" }
+
+tokio = { version = "1", features = ["full"] }
+hex = "0.4" # decodes the recovery key when building a Session
