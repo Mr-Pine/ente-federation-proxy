@@ -63,6 +63,7 @@ async fn main() -> Result<(), Report> {
             "/collections/v2",
             get(collections::collections).fallback(passthrough),
         )
+        .route("/collections/v3", any(|| async { StatusCode::NOT_FOUND }))
         .fallback(passthrough)
         .with_state(AppState {
             http,
