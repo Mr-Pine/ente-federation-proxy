@@ -85,6 +85,11 @@ async fn main() -> Result<(), Report> {
             "/collections/v2",
             get(collections::collections).fallback(passthrough),
         )
+        // Old version of the list. POST on the same path creates albums.
+        .route(
+            "/collections",
+            get(|| async { StatusCode::NOT_FOUND }).fallback(passthrough),
+        )
         .route("/collections/v3", any(|| async { StatusCode::NOT_FOUND }))
         .fallback(passthrough)
         .with_state(AppState {
