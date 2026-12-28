@@ -1,5 +1,8 @@
 mod collections;
 mod config;
+mod db;
+mod user;
+pub mod external;
 
 use std::{
     net::{IpAddr, SocketAddr},
@@ -11,15 +14,20 @@ use axum::{
     body::Body,
     extract::{Request, State},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{any, get},
 };
 use clap::Parser;
-use hyper::{StatusCode, header};
+use ente_core::http::Http;
+use hyper::{HeaderMap, StatusCode, header};
 use rootcause::{Report, prelude::ResultExt};
 use tokio::net::TcpListener;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
-use crate::config::Config;
+use crate::{
+    config::Config,
+    db::Database,
+    user::{User, Users},
+};
 
 #[derive(Debug, Parser)]
 #[command(version, about)]
@@ -36,7 +44,18 @@ struct Cli {
 #[derive(Clone)]
 struct AppState {
     http: reqwest::Client,
+    ente_http: Http,
     upstream: String,
+    db: Database,
+    users: Users,
+}
+
+impl AppState {
+    /// The user a request belongs to. Only use this for requests that upstream
+    /// has accepted, see [`Users`].
+    async fn user(&self, headers: &HeaderMap) -> Result<User, Report> {
+        self.users.get(&self.http, &self.upstream, headers).await
+    }
 }
 
 #[tokio::main]
@@ -55,9 +74,12 @@ async fn main() -> Result<(), Report> {
         .with(tracing_subscriber::fmt::layer())
         .init();
 
+    let db = Database::open(&config.database_path)?;
+
     let http = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
+    let ente_http = Http::new().context("Could not create Ente HTTP client")?;
     let app = Router::new()
         .route(
             "/collections/v2",
@@ -67,7 +89,10 @@ async fn main() -> Result<(), Report> {
         .fallback(passthrough)
         .with_state(AppState {
             http,
+            ente_http,
             upstream: config.upstream_url,
+            db,
+            users: Users::default(),
         });
 
     let address = SocketAddr::from((cli.address, cli.port));

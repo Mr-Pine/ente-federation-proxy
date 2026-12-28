@@ -1,4 +1,7 @@
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 use rootcause::{Report, prelude::ResultExt};
 use serde::{Deserialize, Serialize};
@@ -7,6 +10,13 @@ use serde::{Deserialize, Serialize};
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub upstream_url: String,
+    /// SQLite file, created if missing
+    #[serde(default = "default_database_path")]
+    pub database_path: PathBuf,
+}
+
+fn default_database_path() -> PathBuf {
+    "federation.db".into()
 }
 
 impl Config {
