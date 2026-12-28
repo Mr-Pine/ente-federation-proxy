@@ -1,6 +1,6 @@
 use std::{fs, path::Path};
 
-use anyhow::{Context, Result};
+use rootcause::{Report, prelude::ResultExt};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -10,10 +10,13 @@ pub struct Config {
 }
 
 impl Config {
-    pub fn load(path: &Path) -> Result<Self> {
+    pub fn load(path: &Path) -> Result<Self, Report> {
         let raw = fs::read_to_string(path)
-            .with_context(|| format!("failed to read config file {}", path.display()))?;
-        toml::from_str(&raw)
-            .with_context(|| format!("failed to parse config file {}", path.display()))
+            .context("Failed to read config file")
+            .attach(format!("Path: {}", path.display()))?;
+        let config = toml::from_str(&raw)
+            .context("Failed to parse config file")
+            .attach(format!("Path: {}", path.display()))?;
+        Ok(config)
     }
 }
