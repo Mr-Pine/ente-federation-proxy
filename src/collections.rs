@@ -11,7 +11,7 @@ use ente_core::{
     http::{Api, ApiConfig, Auth, Http},
     pq,
 };
-use hyper::StatusCode;
+use hyper::{HeaderMap, StatusCode};
 use rootcause::{Report, prelude::ResultExt};
 use serde_json::json;
 use tokio::{task::JoinSet, time::timeout};
@@ -197,35 +197,84 @@ pub struct TokenQuery {
 }
 
 pub async fn preview(
-    s: State<AppState>,
-    id: Path<i64>,
-    q: Query<TokenQuery>,
-    req: Request,
-) -> Result<Response, StatusCode> {
-    return file(s, id, q, req, "preview").await;
-}
-
-pub async fn download(
-    s: State<AppState>,
-    id: Path<i64>,
-    q: Query<TokenQuery>,
-    req: Request,
-) -> Result<Response, StatusCode> {
-    return file(s, id, q, req, "download").await;
-}
-
-pub async fn file(
     State(s): State<AppState>,
     Path(id): Path<i64>,
     Query(query): Query<TokenQuery>,
     req: Request,
+) -> Result<Response, StatusCode> {
+    file_redirect(s, id, query, req, "preview").await
+}
+
+pub async fn download(
+    State(s): State<AppState>,
+    Path(id): Path<i64>,
+    Query(query): Query<TokenQuery>,
+    req: Request,
+) -> Result<Response, StatusCode> {
+    file_redirect(s, id, query, req, "download").await
+}
+
+pub async fn thumbnail_v3(
+    State(s): State<AppState>,
+    Path(id): Path<i64>,
+    Query(query): Query<TokenQuery>,
+    req: Request,
+) -> Result<Response, StatusCode> {
+    file_json(s, id, query, req, "preview").await
+}
+
+pub async fn download_v3(
+    State(s): State<AppState>,
+    Path(id): Path<i64>,
+    Query(query): Query<TokenQuery>,
+    req: Request,
+) -> Result<Response, StatusCode> {
+    file_json(s, id, query, req, "download").await
+}
+
+async fn file_redirect(
+    s: AppState,
+    id: i64,
+    query: TokenQuery,
+    req: Request,
     kind: &str,
 ) -> Result<Response, StatusCode> {
-    let Some((album_id, remote_id)) = decode_file_id(id) else {
+    let Some(file) = decode_file_id(id) else {
         return passthrough(State(s), req).await;
     };
+    let url = external_file_url(&s, file, query, req.headers().clone(), kind).await?;
+    Ok(Redirect::temporary(&url).into_response())
+}
 
-    let mut headers = req.headers().clone();
+/// Like [`file_redirect`], but returns the URL as JSON.
+async fn file_json(
+    s: AppState,
+    id: i64,
+    query: TokenQuery,
+    req: Request,
+    kind: &str,
+) -> Result<Response, StatusCode> {
+    let Some(file) = decode_file_id(id) else {
+        return passthrough(State(s), req).await;
+    };
+    let url = external_file_url(&s, file, query, req.headers().clone(), kind)
+        .await
+        .map_err(|status| match status {
+            // The mobile app takes 404 to mean that the server has no v3
+            StatusCode::NOT_FOUND => StatusCode::BAD_REQUEST,
+            status => status,
+        })?;
+    Ok(Json(json!({ "url": url })).into_response())
+}
+
+/// The storage URL that the external server redirects to.
+async fn external_file_url(
+    s: &AppState,
+    (album_id, remote_id): (i64, i64),
+    query: TokenQuery,
+    mut headers: HeaderMap,
+    kind: &str,
+) -> Result<String, StatusCode> {
     if let Some(token) = query.token {
         let token = token.parse().map_err(|_| StatusCode::BAD_REQUEST)?;
         headers.insert("x-auth-token", token);
@@ -251,7 +300,7 @@ pub async fn file(
         .get("location")
         .and_then(|url| url.to_str().ok())
         .ok_or(StatusCode::BAD_GATEWAY)?;
-    Ok(Redirect::temporary(url).into_response())
+    Ok(url.to_owned())
 }
 
 #[derive(serde::Deserialize)]

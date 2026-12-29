@@ -92,6 +92,15 @@ async fn main() -> Result<(), Report> {
             "/files/download/{id}",
             get(collections::download).fallback(passthrough),
         )
+        // Used by the mobile app
+        .route(
+            "/files/thumbnail/v3/{id}",
+            get(collections::thumbnail_v3).fallback(passthrough),
+        )
+        .route(
+            "/files/download/v3/{id}",
+            get(collections::download_v3).fallback(passthrough),
+        )
         .route(
             "/files/data/fetch",
             get(collections::file_data)
