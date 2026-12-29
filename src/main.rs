@@ -10,11 +10,7 @@ use std::{
 };
 
 use axum::{
-    Router,
-    body::Body,
-    extract::{Request, State},
-    response::{IntoResponse, Response},
-    routing::{any, get},
+    Router, body::Body, extract::{Request, State}, response::{IntoResponse, Response}, routing::{any, get, post},
 };
 use clap::Parser;
 use ente_core::http::Http;
@@ -96,6 +92,10 @@ async fn main() -> Result<(), Report> {
         .route(
             "/files/download/{id}",
             get(collections::download).fallback(passthrough),
+        )
+        .route(
+            "/files/data/fetch",
+            post(collections::fetch_file_data).fallback(passthrough),
         )
         // Old version of the list. POST on the same path creates albums.
         .route(

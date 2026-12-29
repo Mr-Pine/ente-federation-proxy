@@ -1,4 +1,5 @@
 use axum::{
+    Json,
     body::{Body, to_bytes},
     extract::{Path, Query, Request, State},
     response::{IntoResponse, Redirect, Response},
@@ -246,6 +247,32 @@ pub async fn file(
         .and_then(|url| url.to_str().ok())
         .ok_or(StatusCode::BAD_GATEWAY)?;
     Ok(Redirect::temporary(url).into_response())
+}
+
+pub async fn fetch_file_data(
+    State(s): State<AppState>,
+    req: Request,
+) -> Result<Response, StatusCode> {
+    let (mut parts, body) = req.into_parts();
+    let bytes = to_bytes(body, 1 << 20)
+        .await
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let mut json: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|_| StatusCode::BAD_REQUEST)?;
+
+    if let Some(ids) = json.get_mut("fileIDs").and_then(|ids| ids.as_array_mut()) {
+        ids.retain(|id| id.as_i64().and_then(decode_file_id).is_none());
+        if ids.is_empty() {
+            return Ok(Json(json!({ "data": [] })).into_response());
+        }
+    }
+
+    parts.headers.remove(hyper::header::CONTENT_LENGTH);
+    passthrough(
+        State(s),
+        Request::from_parts(parts, Body::from(json.to_string())),
+    )
+    .await
 }
 
 fn seal_collection_key(
