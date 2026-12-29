@@ -1,6 +1,7 @@
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::{Duration, Instant},
 };
 
 use ente_accounts::{AccountsClient, AccountsClientConfig};
@@ -12,6 +13,8 @@ const AUTH_TOKEN: &str = "x-auth-token";
 /// Tokens are only valid for the app they were issued to, which Ente
 /// determines from this header.
 const CLIENT_PACKAGE: &str = "x-client-package";
+/// How long a token can still be used here after the user logged out.
+const CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 
 /// An Ente user on the upstream server.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,11 +26,13 @@ pub struct User {
 
 /// Resolves auth tokens to Ente users.
 ///
-/// A token always belongs to the same user, so entries are kept until restart.
-/// A cached user doesn't mean that the token is still valid though: only use it
-/// for requests that upstream has accepted.
+/// Entries expire after [`CACHE_TTL`], so that upstream regularly checks whether
+/// the token is still valid.
 #[derive(Clone, Default)]
-pub struct Users(Arc<Mutex<HashMap<HeaderValue, User>>>);
+pub struct Users(Arc<Mutex<Cache>>);
+
+/// Users with the time they were looked up
+type Cache = HashMap<HeaderValue, (User, Instant)>;
 
 impl Users {
     pub async fn get(
@@ -41,21 +46,27 @@ impl Users {
             .ok_or_else(|| report!("Request has no auth token"))?;
 
         let cached = self.cache().get(token).cloned();
-        if let Some(user) = cached {
+        if let Some((user, looked_up)) = cached
+            && looked_up.elapsed() < CACHE_TTL
+        {
             return Ok(user);
         }
 
+        // Before the lookup, so that a slow one doesn't extend the lifetime
+        let now = Instant::now();
         let client_package = headers.get(CLIENT_PACKAGE);
         let (id, public_key) = tokio::try_join!(
             fetch_id(http, upstream, token, client_package),
             fetch_public_key(upstream, token, client_package),
         )?;
         let user = User { id, public_key };
-        self.cache().insert(token.clone(), user.clone());
+        let mut cache = self.cache();
+        cache.retain(|_, (_, looked_up)| looked_up.elapsed() < CACHE_TTL);
+        cache.insert(token.clone(), (user.clone(), now));
         Ok(user)
     }
 
-    fn cache(&self) -> MutexGuard<'_, HashMap<HeaderValue, User>> {
+    fn cache(&self) -> MutexGuard<'_, Cache> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -202,6 +213,23 @@ mod tests {
         }
         // ID and public key for both users
         assert_eq!(requests.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn entries_expire() {
+        let (url, requests) = upstream().await;
+        let (http, users) = (reqwest::Client::new(), Users::default());
+        users.get(&http, &url, &headers("a")).await.unwrap();
+        users.get(&http, &url, &headers("b")).await.unwrap();
+        assert_eq!(requests.load(Ordering::SeqCst), 4);
+
+        for (_, looked_up) in users.cache().values_mut() {
+            *looked_up -= CACHE_TTL;
+        }
+        users.get(&http, &url, &headers("a")).await.unwrap();
+        assert_eq!(requests.load(Ordering::SeqCst), 6);
+        // The expired entry of "b" is gone
+        assert_eq!(users.cache().len(), 1);
     }
 
     #[tokio::test]

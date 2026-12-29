@@ -47,8 +47,7 @@ struct AppState {
 }
 
 impl AppState {
-    /// The user a request belongs to. Only use this for requests that upstream
-    /// has accepted, see [`Users`].
+    /// The user a request belongs to, according to upstream.
     async fn user(&self, headers: &HeaderMap) -> Result<User, Report> {
         self.users.get(&self.http, &self.upstream, headers).await
     }
