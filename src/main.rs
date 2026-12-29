@@ -21,7 +21,10 @@ use clap::Parser;
 use ente_core::http::Http;
 use hyper::{HeaderMap, StatusCode, header, header::HeaderValue};
 use rootcause::{Report, prelude::ResultExt};
-use tokio::net::TcpListener;
+use tokio::{
+    net::TcpListener,
+    signal::unix::{SignalKind, signal},
+};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 use crate::{
@@ -144,6 +147,7 @@ async fn main() -> Result<(), Report> {
         .await
         .context("Could not bind address")?;
     axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal()?)
         .await
         .context("Could not serve app")?;
 
@@ -165,6 +169,19 @@ async fn allow_origin(req: Request, next: Next) -> Response {
         );
     }
     res
+}
+
+/// As PID 1 in a container, SIGTERM is ignored unless we handle it.
+fn shutdown_signal() -> Result<impl Future<Output = ()>, Report> {
+    let mut terminate =
+        signal(SignalKind::terminate()).context("Could not listen for SIGTERM")?;
+    let mut interrupt = signal(SignalKind::interrupt()).context("Could not listen for SIGINT")?;
+    Ok(async move {
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = interrupt.recv() => {}
+        }
+    })
 }
 
 async fn passthrough(State(s): State<AppState>, req: Request) -> Result<Response, StatusCode> {
