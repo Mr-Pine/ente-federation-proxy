@@ -1,8 +1,8 @@
 mod collections;
 mod config;
 mod db;
-mod user;
 pub mod external;
+mod user;
 
 use std::{
     net::{IpAddr, SocketAddr},
@@ -84,6 +84,18 @@ async fn main() -> Result<(), Report> {
         .route(
             "/collections/v2",
             get(collections::collections).fallback(passthrough),
+        )
+        .route(
+            "/collections/v2/diff",
+            get(collections::diff).fallback(passthrough),
+        )
+        .route(
+            "/files/preview/{id}",
+            get(collections::preview).fallback(passthrough),
+        )
+        .route(
+            "/files/download/{id}",
+            get(collections::download).fallback(passthrough),
         )
         // Old version of the list. POST on the same path creates albums.
         .route(

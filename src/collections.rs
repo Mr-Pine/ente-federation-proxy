@@ -1,7 +1,7 @@
 use axum::{
     body::{Body, to_bytes},
-    extract::{Query, Request, State},
-    response::Response,
+    extract::{Path, Query, Request, State},
+    response::{IntoResponse, Redirect, Response},
 };
 use ente_core::{
     crypto::Key,
@@ -9,13 +9,16 @@ use ente_core::{
     pq,
 };
 use hyper::StatusCode;
-use reqwest::Client;
 use rootcause::{Report, prelude::ResultExt};
 use serde_json::json;
 
-use crate::{AppState, external::EXTERNAL_ID_BASE, passthrough};
+use crate::{
+    AppState,
+    external::{EXTERNAL_ID_BASE, ExternalAlbum, decode_file_id, encode_file_id},
+    passthrough,
+};
 
-use ente_collections::client::{Collection, Owner};
+use ente_collections::client::{Collection, File, Owner};
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct CollectionsResponse {
@@ -127,6 +130,126 @@ pub async fn collections(
     Ok(Response::from_parts(parts, Body::from(response_data)))
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffQuery {
+    #[serde(default)]
+    since_time: i64,
+    #[serde(default)]
+    #[serde(rename = "collectionID")]
+    collection_id: i64,
+}
+
+pub async fn diff(
+    State(s): State<AppState>,
+    Query(query): Query<DiffQuery>,
+    req: Request,
+) -> Result<Response, StatusCode> {
+    if query.collection_id < EXTERNAL_ID_BASE {
+        return passthrough(State(s), req).await;
+    }
+    tracing::info!(?req);
+
+    let id = ExternalAlbum::from_ente_id(query.collection_id);
+
+    let headers = req.headers().clone();
+    let user = match s.user(&headers).await {
+        Ok(user) => user,
+        Err(err) => {
+            // Still return the user's own albums
+            tracing::error!(%err, "could not determine user");
+            return Err(StatusCode::FORBIDDEN);
+        }
+    };
+    let external_album =
+        s.db.external_album(user.id, id)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .ok_or(StatusCode::BAD_REQUEST)?;
+    let mut external_diff = external_collection_diff(
+        &s.ente_http,
+        &external_album.link.api_url,
+        &external_album.link.access_token,
+        query.since_time,
+    )
+    .await
+    .map_err(|_| StatusCode::BAD_REQUEST)?;
+
+    for file in &mut external_diff.diff {
+        file.collection_id = external_album.ente_id();
+        file.owner_id = EXTERNAL_ID_BASE;
+        file.id = encode_file_id(external_album.id, file.id)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    }
+
+    let response_data =
+        serde_json::to_string(&external_diff).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Response::new(Body::from(response_data)))
+}
+
+#[derive(serde::Deserialize)]
+pub struct TokenQuery {
+    token: Option<String>,
+}
+
+pub async fn preview(
+    s: State<AppState>,
+    id: Path<i64>,
+    q: Query<TokenQuery>,
+    req: Request,
+) -> Result<Response, StatusCode> {
+    return file(s, id, q, req, "preview").await;
+}
+
+pub async fn download(
+    s: State<AppState>,
+    id: Path<i64>,
+    q: Query<TokenQuery>,
+    req: Request,
+) -> Result<Response, StatusCode> {
+    return file(s, id, q, req, "download").await;
+}
+
+pub async fn file(
+    State(s): State<AppState>,
+    Path(id): Path<i64>,
+    Query(query): Query<TokenQuery>,
+    req: Request,
+    kind: &str,
+) -> Result<Response, StatusCode> {
+    let Some((album_id, remote_id)) = decode_file_id(id) else {
+        return passthrough(State(s), req).await;
+    };
+
+    let mut headers = req.headers().clone();
+    if let Some(token) = query.token {
+        let token = token.parse().map_err(|_| StatusCode::BAD_REQUEST)?;
+        headers.insert("x-auth-token", token);
+    }
+    let user = s
+        .user(&headers)
+        .await
+        .map_err(|_| StatusCode::UNAUTHORIZED)?;
+    let album =
+        s.db.external_album(user.id, album_id)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .ok_or(StatusCode::NOT_FOUND)?;
+
+    let res = public_api(&s.ente_http, &album.link.api_url, &album.link.access_token)
+        .get(&format!("/public-collection/files/{kind}/{remote_id}"))
+        .send()
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+
+    let url = res
+        .headers()
+        .get("location")
+        .and_then(|url| url.to_str().ok())
+        .ok_or(StatusCode::BAD_GATEWAY)?;
+    Ok(Redirect::temporary(url).into_response())
+}
+
 fn seal_collection_key(
     collection_key: &str,
     public_key: &str,
@@ -147,25 +270,27 @@ fn seal_collection_key(
     Ok(sealed.classical)
 }
 
-async fn external_collection(
-    http: &Http,
-    api_url: &str,
-    token: &str,
-) -> Result<Collection, Report> {
+fn public_api(http: &Http, api_url: &str, token: &str) -> Api {
     let mut config = ApiConfig::new(api_url.to_string());
     config.auth = Some(Auth::PublicAlbum {
         access_token: token.to_string(),
         jwt: None,
         link_device: None,
     });
-    let api = Api::new(http.clone(), config);
+    Api::new(http.clone(), config)
+}
 
+async fn external_collection(
+    http: &Http,
+    api_url: &str,
+    token: &str,
+) -> Result<Collection, Report> {
     #[derive(serde::Deserialize)]
     struct Info {
         collection: Collection,
     }
 
-    let info: Info = api
+    let info: Info = public_api(http, api_url, token)
         .get("/public-collection/info")
         .send()
         .await
@@ -176,4 +301,32 @@ async fn external_collection(
         .json()
         .await?;
     Ok(info.collection)
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DiffResponse {
+    diff: Vec<File>,
+    has_more: bool,
+}
+
+async fn external_collection_diff(
+    http: &Http,
+    api_url: &str,
+    token: &str,
+    since: i64,
+) -> Result<DiffResponse, Report> {
+    let diff_result = public_api(http, api_url, token)
+        .get("/public-collection/diff")
+        .query(&[("sinceTime", since)])
+        .send()
+        .await
+        .context("Could not get public diff")?
+        .error_for_code()
+        .await
+        .context("Got err r response for public diff")?
+        .json()
+        .await
+        .context("Could not parse public diff")?;
+    Ok(diff_result)
 }

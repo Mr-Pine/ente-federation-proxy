@@ -4,7 +4,7 @@ use std::{
 };
 
 use rootcause::{Report, prelude::ResultExt};
-use rusqlite::{Connection, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::external::{AlbumLink, ExternalAlbum};
 
@@ -84,6 +84,21 @@ impl Database {
         .await
     }
 
+    /// `None` if there is no such album or if it belongs to another user. `id` is
+    /// the database ID, see [`ExternalAlbum::from_ente_id`].
+    pub async fn external_album(
+        &self,
+        user_id: i64,
+        id: i64,
+    ) -> Result<Option<ExternalAlbum>, Report> {
+        self.call(move |conn| {
+            conn.prepare_cached("SELECT * FROM external_albums WHERE user_id = ?1 AND id = ?2")?
+                .query_row([user_id, id], ExternalAlbum::from_row)
+                .optional()
+        })
+        .await
+    }
+
     /// rusqlite is blocking, so run queries off the async worker threads.
     async fn call<T: Send + 'static>(
         &self,
@@ -126,6 +141,17 @@ mod tests {
         assert!(db.external_albums(1).await.unwrap() == [first]);
         assert!(db.external_albums(2).await.unwrap() == [second]);
         assert!(db.external_albums(3).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn albums_are_only_found_for_their_user() {
+        let db = database();
+        // Different IDs, so that swapped arguments don't go unnoticed
+        let album = db.add_external_album(7, link("a")).await.unwrap();
+
+        assert!(db.external_album(7, album.id).await.unwrap() == Some(album.clone()));
+        assert!(db.external_album(8, album.id).await.unwrap().is_none());
+        assert!(db.external_album(7, album.id + 1).await.unwrap().is_none());
     }
 
     #[tokio::test]
