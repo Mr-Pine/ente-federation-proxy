@@ -10,7 +10,7 @@ use std::{
 };
 
 use axum::{
-    Router, body::Body, extract::{Request, State}, response::{IntoResponse, Response}, routing::{any, get, post},
+    Router, body::Body, extract::{Request, State}, response::{IntoResponse, Response}, routing::{any, get, put},
 };
 use clap::Parser;
 use ente_core::http::Http;
@@ -98,6 +98,10 @@ async fn main() -> Result<(), Report> {
             get(collections::file_data)
                 .post(collections::fetch_file_data)
                 .fallback(passthrough),
+        )
+        .route(
+            "/files/data",
+            put(collections::put_file_data).fallback(passthrough),
         )
         // Also matches other endpoints, such as /collections/sharees
         .route(

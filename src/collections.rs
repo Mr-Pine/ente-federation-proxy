@@ -299,6 +299,29 @@ pub async fn fetch_file_data(
     .await
 }
 
+/// Accepts ML data of external files without storing it. The app then keeps its
+/// local index, instead of marking the file as failed.
+pub async fn put_file_data(
+    State(s): State<AppState>,
+    req: Request,
+) -> Result<Response, StatusCode> {
+    #[derive(serde::Deserialize)]
+    struct FileData {
+        #[serde(rename = "fileID")]
+        file_id: i64,
+    }
+
+    let (parts, body) = req.into_parts();
+    let bytes = to_bytes(body, 32 << 20)
+        .await
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let data: FileData = serde_json::from_slice(&bytes).map_err(|_| StatusCode::BAD_REQUEST)?;
+    if decode_file_id(data.file_id).is_some() {
+        return Ok(StatusCode::OK.into_response());
+    }
+    passthrough(State(s), Request::from_parts(parts, Body::from(bytes))).await
+}
+
 fn seal_collection_key(
     collection_key: &str,
     public_key: &str,
