@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use axum::{
     Json,
     body::{Body, to_bytes},
@@ -12,6 +14,7 @@ use ente_core::{
 use hyper::StatusCode;
 use rootcause::{Report, prelude::ResultExt};
 use serde_json::json;
+use tokio::{task::JoinSet, time::timeout};
 
 use crate::{
     AppState,
@@ -20,6 +23,8 @@ use crate::{
 };
 
 use ente_collections::client::{Collection, File, Owner};
+
+const EXTERNAL_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct CollectionsResponse {
@@ -60,50 +65,24 @@ pub async fn collections(
         tracing::error!(%err, "could not load external albums");
         Vec::new()
     });
-    let mut external_collections = Vec::new();
+    // Load them in parallel, so that slow servers don't add up
+    let mut tasks = JoinSet::new();
     for album in albums {
-        let mut collection =
-            match external_collection(&s.ente_http, &album.link.api_url, &album.link.access_token)
-                .await
-            {
-                Ok(album_info) => album_info,
-                Err(err) => {
-                    tracing::error!(%err);
-                    return Err(StatusCode::INTERNAL_SERVER_ERROR);
-                }
-            };
-        if collection.updation_time < query.since_time {
-            continue;
-        }
-
-        collection.id = album.ente_id();
-        collection.owner = Owner {
-            id: EXTERNAL_ID_BASE,
-            extra: serde_json::Map::from_iter([(
-                "email".to_owned(),
-                json!(format!("external@{}", &album.link.api_url)),
-            )]),
-        };
-
-        collection.encrypted_key = seal_collection_key(
-            &album.link.collection_key,
-            &user.public_key,
-            album.ente_id(),
-        )
-        .context("Could not seal key")
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        collection.key_decryption_nonce = None;
-
-        collection.kek_encrypted_key = None;
-        collection.kek_key_decryption_nonce = None;
-        collection.pq_encrypted_key = None;
-        collection.pq_wrapped_encrypted_key = None;
-
-        collection.extra.insert("sharees".into(), json!([]));
-        collection.extra.insert("publicURLs".into(), json!([]));
-
-        external_collections.push(collection);
+        let (http, public_key) = (s.ente_http.clone(), user.public_key.clone());
+        tasks.spawn(async move {
+            timeout(
+                EXTERNAL_TIMEOUT,
+                app_collection(&http, &album, &public_key),
+            )
+            .await
+            .context("External server timed out")
+            .map_err(Report::from)
+            .flatten()
+            .inspect_err(|err| tracing::error!(%err, id = album.id, "skipping external album"))
+            .ok()
+        });
     }
+    let external_collections: Vec<_> = tasks.join_all().await.into_iter().flatten().collect();
     tracing::debug!(
         user_id = user.id,
         since_time = query.since_time,
@@ -111,7 +90,7 @@ pub async fn collections(
         "album list"
     );
 
-    let (parts, body) = res.into_parts();
+    let (mut parts, body) = res.into_parts();
 
     let bytes = to_bytes(body, 32 << 20).await.map_err(|err| {
         tracing::error!(%err, "failed to read upstream body");
@@ -128,6 +107,7 @@ pub async fn collections(
     collections.collections.extend(external_collections);
     let response_data =
         serde_json::to_string(&collections).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    parts.headers.remove(hyper::header::CONTENT_LENGTH);
     Ok(Response::from_parts(parts, Body::from(response_data)))
 }
 
@@ -303,6 +283,40 @@ fn public_api(http: &Http, api_url: &str, token: &str) -> Api {
         link_device: None,
     });
     Api::new(http.clone(), config)
+}
+
+/// The external album as the app should see it.
+async fn app_collection(
+    http: &Http,
+    album: &ExternalAlbum,
+    public_key: &str,
+) -> Result<Collection, Report> {
+    let mut collection =
+        external_collection(http, &album.link.api_url, &album.link.access_token).await?;
+
+    let api_url = reqwest::Url::parse(&album.link.api_url).context("Invalid API URL")?;
+    let host = api_url.host_str().unwrap_or("unknown.invalid");
+    collection.id = album.ente_id();
+    collection.owner = Owner {
+        id: EXTERNAL_ID_BASE,
+        extra: serde_json::Map::from_iter([(
+            "email".to_owned(),
+            json!(format!("external@{host}")),
+        )]),
+    };
+
+    collection.encrypted_key =
+        seal_collection_key(&album.link.collection_key, public_key, album.ente_id())?;
+    collection.key_decryption_nonce = None;
+
+    collection.kek_encrypted_key = None;
+    collection.kek_key_decryption_nonce = None;
+    collection.pq_encrypted_key = None;
+    collection.pq_wrapped_encrypted_key = None;
+
+    collection.extra.insert("sharees".into(), json!([]));
+    collection.extra.insert("publicURLs".into(), json!([]));
+    Ok(collection)
 }
 
 async fn external_collection(
