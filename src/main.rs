@@ -10,11 +10,16 @@ use std::{
 };
 
 use axum::{
-    Router, body::Body, extract::{Request, State}, response::{IntoResponse, Response}, routing::{any, get, put},
+    Router,
+    body::Body,
+    extract::{Request, State},
+    middleware::{Next, from_fn},
+    response::{IntoResponse, Response},
+    routing::{any, get, put},
 };
 use clap::Parser;
 use ente_core::http::Http;
-use hyper::{HeaderMap, StatusCode, header};
+use hyper::{HeaderMap, StatusCode, header, header::HeaderValue};
 use rootcause::{Report, prelude::ResultExt};
 use tokio::net::TcpListener;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
@@ -123,6 +128,7 @@ async fn main() -> Result<(), Report> {
         )
         .route("/collections/v3", any(|| async { StatusCode::NOT_FOUND }))
         .fallback(passthrough)
+        .layer(from_fn(allow_origin))
         .with_state(AppState {
             http,
             ente_http,
@@ -142,6 +148,23 @@ async fn main() -> Result<(), Report> {
         .context("Could not serve app")?;
 
     Ok(())
+}
+
+/// Browsers need this on our own responses too. Forwarded ones already have it.
+async fn allow_origin(req: Request, next: Next) -> Response {
+    let origin = req.headers().get(header::ORIGIN).cloned();
+    let mut res = next.run(req).await;
+    if let Some(origin) = origin
+        && !res.headers().contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+    {
+        let headers = res.headers_mut();
+        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_CREDENTIALS,
+            HeaderValue::from_static("true"),
+        );
+    }
+    res
 }
 
 async fn passthrough(State(s): State<AppState>, req: Request) -> Result<Response, StatusCode> {
