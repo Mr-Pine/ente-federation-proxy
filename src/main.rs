@@ -126,7 +126,8 @@ async fn main() -> Result<(), Report> {
 }
 
 async fn passthrough(State(s): State<AppState>, req: Request) -> Result<Response, StatusCode> {
-    tracing::trace!(?req);
+    // Headers and query can contain the login token
+    tracing::trace!(method = %req.method(), path = req.uri().path(), "passthrough");
 
     let (mut parts, body) = req.into_parts();
     let path = parts.uri.path_and_query().map_or("/", |p| p.as_str());

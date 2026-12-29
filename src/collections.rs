@@ -39,10 +39,8 @@ pub async fn collections(
     Query(query): Query<CollectionsQuery>,
     req: Request,
 ) -> Result<Response, StatusCode> {
-    tracing::info!(?req);
     let headers = req.headers().clone();
     let res = passthrough(State(s.clone()), req).await?;
-    tracing::info!(?res);
     if !res.status().is_success() {
         return Ok(res);
     }
@@ -55,7 +53,6 @@ pub async fn collections(
             return Ok(res);
         }
     };
-    tracing::info!(user_id = user.id, since_time = query.since_time, "user");
 
     let albums = s.db.external_albums(user.id).await.unwrap_or_else(|err| {
         // Still return the user's own albums
@@ -64,8 +61,6 @@ pub async fn collections(
     });
     let mut external_collections = Vec::new();
     for album in albums {
-        // The link gives access to the album, so don't log it
-        tracing::info!(id = album.id, "external album");
         let mut collection =
             match external_collection(&s.ente_http, &album.link.api_url, &album.link.access_token)
                 .await
@@ -108,7 +103,12 @@ pub async fn collections(
 
         external_collections.push(collection);
     }
-    tracing::info!(external_count = external_collections.len());
+    tracing::debug!(
+        user_id = user.id,
+        since_time = query.since_time,
+        external = external_collections.len(),
+        "album list"
+    );
 
     let (parts, body) = res.into_parts();
 
@@ -148,8 +148,6 @@ pub async fn diff(
     if query.collection_id < EXTERNAL_ID_BASE {
         return passthrough(State(s), req).await;
     }
-    tracing::info!(?req);
-
     let id = ExternalAlbum::from_ente_id(query.collection_id);
 
     let headers = req.headers().clone();
