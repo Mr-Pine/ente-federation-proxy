@@ -1,3 +1,4 @@
 /target
 /config.toml
 /federation.db*
+/result
