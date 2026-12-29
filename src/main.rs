@@ -99,6 +99,11 @@ async fn main() -> Result<(), Report> {
                 .post(collections::fetch_file_data)
                 .fallback(passthrough),
         )
+        // Also matches other endpoints, such as /collections/sharees
+        .route(
+            "/collections/{id}",
+            get(collections::collection).fallback(passthrough),
+        )
         // Old version of the list. POST on the same path creates albums.
         .route(
             "/collections",

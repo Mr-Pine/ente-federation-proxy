@@ -70,16 +70,10 @@ pub async fn collections(
     for album in albums {
         let (http, public_key) = (s.ente_http.clone(), user.public_key.clone());
         tasks.spawn(async move {
-            timeout(
-                EXTERNAL_TIMEOUT,
-                app_collection(&http, &album, &public_key),
-            )
-            .await
-            .context("External server timed out")
-            .map_err(Report::from)
-            .flatten()
-            .inspect_err(|err| tracing::error!(%err, id = album.id, "skipping external album"))
-            .ok()
+            app_collection(&http, &album, &public_key)
+                .await
+                .inspect_err(|err| tracing::error!(%err, id = album.id, "skipping external album"))
+                .ok()
         });
     }
     let external_collections: Vec<_> = tasks.join_all().await.into_iter().flatten().collect();
@@ -109,6 +103,37 @@ pub async fn collections(
         serde_json::to_string(&collections).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     parts.headers.remove(hyper::header::CONTENT_LENGTH);
     Ok(Response::from_parts(parts, Body::from(response_data)))
+}
+
+pub async fn collection(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Result<Response, StatusCode> {
+    let id = match id.parse::<i64>() {
+        Ok(id) if id > EXTERNAL_ID_BASE => ExternalAlbum::from_ente_id(id),
+        _ => return passthrough(State(s), req).await,
+    };
+
+    let user = s.user(req.headers()).await.map_err(|err| {
+        tracing::error!(%err, "could not determine user");
+        StatusCode::UNAUTHORIZED
+    })?;
+    let album =
+        s.db.external_album(user.id, id)
+            .await
+            .map_err(|err| {
+                tracing::error!(%err, "could not load external album");
+                StatusCode::INTERNAL_SERVER_ERROR
+            })?
+            .ok_or(StatusCode::NOT_FOUND)?;
+    let collection = app_collection(&s.ente_http, &album, &user.public_key)
+        .await
+        .map_err(|err| {
+            tracing::error!(%err, id, "could not get external album");
+            StatusCode::BAD_GATEWAY
+        })?;
+    Ok(Json(json!({ "collection": collection })).into_response())
 }
 
 #[derive(serde::Deserialize)]
@@ -310,8 +335,12 @@ async fn app_collection(
     album: &ExternalAlbum,
     public_key: &str,
 ) -> Result<Collection, Report> {
-    let mut collection =
-        external_collection(http, &album.link.api_url, &album.link.access_token).await?;
+    let mut collection = timeout(
+        EXTERNAL_TIMEOUT,
+        external_collection(http, &album.link.api_url, &album.link.access_token),
+    )
+    .await
+    .context("External server timed out")??;
 
     let api_url = reqwest::Url::parse(&album.link.api_url).context("Invalid API URL")?;
     let host = api_url.host_str().unwrap_or("unknown.invalid");
