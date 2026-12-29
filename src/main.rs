@@ -95,7 +95,9 @@ async fn main() -> Result<(), Report> {
         )
         .route(
             "/files/data/fetch",
-            post(collections::fetch_file_data).fallback(passthrough),
+            get(collections::file_data)
+                .post(collections::fetch_file_data)
+                .fallback(passthrough),
         )
         // Old version of the list. POST on the same path creates albums.
         .route(

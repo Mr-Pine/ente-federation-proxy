@@ -229,6 +229,25 @@ pub async fn file(
     Ok(Redirect::temporary(url).into_response())
 }
 
+#[derive(serde::Deserialize)]
+pub struct FileDataQuery {
+    #[serde(default, rename = "fileID")]
+    file_id: i64,
+}
+
+/// The app asks this for the streaming version of a video. Say that external
+/// files have none, so that it plays the original.
+pub async fn file_data(
+    State(s): State<AppState>,
+    Query(query): Query<FileDataQuery>,
+    req: Request,
+) -> Result<Response, StatusCode> {
+    if decode_file_id(query.file_id).is_some() {
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
+    passthrough(State(s), req).await
+}
+
 pub async fn fetch_file_data(
     State(s): State<AppState>,
     req: Request,
