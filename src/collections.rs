@@ -20,6 +20,7 @@ use crate::{
     AppState,
     external::{EXTERNAL_ID_BASE, ExternalAlbum, decode_file_id, encode_file_id},
     passthrough,
+    user::User,
 };
 
 use ente_collections::client::{Collection, File, Owner};
@@ -38,6 +39,21 @@ struct CollectionsResponse {
 pub struct CollectionsQuery {
     #[serde(default)]
     since_time: i64,
+    #[serde(flatten)]
+    pq: PqQuery,
+}
+
+#[derive(serde::Deserialize)]
+pub struct PqQuery {
+    pq: Option<String>,
+}
+
+impl PqQuery {
+    /// Whether the app can open post-quantum keys. Others can't open an album
+    /// that has one, which would break their whole sync.
+    fn accepted(&self) -> bool {
+        self.pq.as_deref() == Some("true")
+    }
 }
 
 pub async fn collections(
@@ -68,9 +84,9 @@ pub async fn collections(
     // Load them in parallel, so that slow servers don't add up
     let mut tasks = JoinSet::new();
     for album in albums {
-        let (http, public_key) = (s.ente_http.clone(), user.public_key.clone());
+        let (http, user, pq) = (s.ente_http.clone(), user.clone(), query.pq.accepted());
         tasks.spawn(async move {
-            app_collection(&http, &album, &public_key)
+            app_collection(&http, &album, &user, pq)
                 .await
                 .inspect_err(|err| tracing::error!(%err, id = album.id, "skipping external album"))
                 .ok()
@@ -108,6 +124,7 @@ pub async fn collections(
 pub async fn collection(
     State(s): State<AppState>,
     Path(id): Path<String>,
+    Query(pq): Query<PqQuery>,
     req: Request,
 ) -> Result<Response, StatusCode> {
     let id = match id.parse::<i64>() {
@@ -127,7 +144,7 @@ pub async fn collection(
                 StatusCode::INTERNAL_SERVER_ERROR
             })?
             .ok_or(StatusCode::NOT_FOUND)?;
-    let collection = app_collection(&s.ente_http, &album, &user.public_key)
+    let collection = app_collection(&s.ente_http, &album, &user, pq.accepted())
         .await
         .map_err(|err| {
             tracing::error!(%err, id, "could not get external album");
@@ -372,22 +389,29 @@ pub async fn put_file_data(
 
 fn seal_collection_key(
     collection_key: &str,
-    public_key: &str,
+    user: &User,
+    accepts_pq: bool,
     album_id: i64,
-) -> Result<Option<String>, Report> {
+) -> Result<pq::SealedCopies, Report> {
     let key = bs58::decode(collection_key)
         .into_vec()
         .context("Invalid collection key")?;
     let key = Key::try_from_slice(&key).context("Collection key has wrong length")?;
-    let recipient = pq::Recipient::new(public_key, None).context("Invalid public key")?;
-    let sealed = pq::seal(
+    let pq_public_key = user.pq_public_key.as_deref().filter(|_| accepts_pq);
+    let recipient =
+        pq::Recipient::new(&user.public_key, pq_public_key).context("Invalid public key")?;
+    let mut sealed = pq::seal(
         key.as_bytes(),
         &recipient,
         pq::COLLECTION_KEY,
         &pq::aad(album_id),
     )
     .context("Could not seal collection key")?;
-    Ok(sealed.classical)
+    // Like Ente: the classical copy would undo the protection of the other one
+    if sealed.pq.is_some() {
+        sealed.classical = None;
+    }
+    Ok(sealed)
 }
 
 fn public_api(http: &Http, api_url: &str, token: &str) -> Api {
@@ -404,7 +428,8 @@ fn public_api(http: &Http, api_url: &str, token: &str) -> Api {
 async fn app_collection(
     http: &Http,
     album: &ExternalAlbum,
-    public_key: &str,
+    user: &User,
+    accepts_pq: bool,
 ) -> Result<Collection, Report> {
     let mut collection = timeout(
         EXTERNAL_TIMEOUT,
@@ -424,13 +449,18 @@ async fn app_collection(
         )]),
     };
 
-    collection.encrypted_key =
-        seal_collection_key(&album.link.collection_key, public_key, album.ente_id())?;
+    let sealed = seal_collection_key(
+        &album.link.collection_key,
+        user,
+        accepts_pq,
+        album.ente_id(),
+    )?;
+    collection.encrypted_key = sealed.classical;
+    collection.pq_encrypted_key = sealed.pq;
     collection.key_decryption_nonce = None;
 
     collection.kek_encrypted_key = None;
     collection.kek_key_decryption_nonce = None;
-    collection.pq_encrypted_key = None;
     collection.pq_wrapped_encrypted_key = None;
 
     collection.extra.insert("sharees".into(), json!([]));
@@ -487,4 +517,56 @@ async fn external_collection_diff(
         .await
         .context("Could not parse public diff")?;
     Ok(diff_result)
+}
+
+#[cfg(test)]
+mod tests {
+    use ente_core::{
+        b64,
+        crypto::{SecretKey, hpke},
+    };
+
+    use super::*;
+
+    #[test]
+    fn seals_keys_for_the_app() {
+        let secret_key = SecretKey::generate();
+        let pq_secret_key = hpke::SecretKey::generate();
+        let mut user = User {
+            id: 1,
+            public_key: b64::encode(secret_key.public_key().as_bytes()),
+            pq_public_key: Some(b64::encode(pq_secret_key.public_key().as_bytes())),
+        };
+        let link_key = bs58::encode([7; 32]).into_string();
+        let seal = |user: &User, accepts_pq| {
+            seal_collection_key(&link_key, user, accepts_pq, EXTERNAL_ID_BASE + 1).unwrap()
+        };
+        let open = |sealed: &pq::SealedCopies| {
+            let copy = pq::SealedCopy {
+                classical: sealed.classical.as_deref(),
+                pq: sealed.pq.as_deref(),
+                pq_wrapped: None,
+            };
+            pq::open(
+                copy,
+                &secret_key,
+                Some(&pq_secret_key),
+                pq::COLLECTION_KEY,
+                &pq::aad(EXTERNAL_ID_BASE + 1),
+            )
+            .unwrap()
+        };
+
+        let sealed = seal(&user, true);
+        assert!(sealed.classical.is_none() && sealed.pq.is_some());
+        assert_eq!(open(&sealed), [7; 32]);
+
+        let sealed = seal(&user, false);
+        assert!(sealed.classical.is_some() && sealed.pq.is_none());
+        assert_eq!(open(&sealed), [7; 32]);
+
+        user.pq_public_key = None;
+        let sealed = seal(&user, true);
+        assert!(sealed.classical.is_some() && sealed.pq.is_none());
+    }
 }

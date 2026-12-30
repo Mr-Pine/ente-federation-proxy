@@ -4,7 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ente_accounts::{AccountsClient, AccountsClientConfig};
+use ente_accounts::{AccountsClient, AccountsClientConfig, KeyAttributes};
 use hyper::{HeaderMap, header::HeaderValue};
 use rootcause::{Report, prelude::ResultExt, report};
 use serde::Deserialize;
@@ -22,6 +22,8 @@ pub struct User {
     pub id: i64,
     /// Base64. Album keys sealed with this can only be opened by the user.
     pub public_key: String,
+    /// Post-quantum counterpart of `public_key`, if the user has one
+    pub pq_public_key: Option<String>,
 }
 
 /// Resolves auth tokens to Ente users.
@@ -55,11 +57,15 @@ impl Users {
         // Before the lookup, so that a slow one doesn't extend the lifetime
         let now = Instant::now();
         let client_package = headers.get(CLIENT_PACKAGE);
-        let (id, public_key) = tokio::try_join!(
+        let (id, keys) = tokio::try_join!(
             fetch_id(http, upstream, token, client_package),
-            fetch_public_key(upstream, token, client_package),
+            fetch_keys(upstream, token, client_package),
         )?;
-        let user = User { id, public_key };
+        let user = User {
+            id,
+            public_key: keys.public_key,
+            pq_public_key: keys.pq_key_attributes.map(|keys| keys.public_key),
+        };
         let mut cache = self.cache();
         cache.retain(|_, (_, looked_up)| looked_up.elapsed() < CACHE_TTL);
         cache.insert(token.clone(), (user.clone(), now));
@@ -105,11 +111,11 @@ async fn fetch_id(
     Ok(response.subscription.user_id)
 }
 
-async fn fetch_public_key(
+async fn fetch_keys(
     upstream: &str,
     token: &HeaderValue,
     client_package: Option<&HeaderValue>,
-) -> Result<String, Report> {
+) -> Result<KeyAttributes, Report> {
     let client_package = match client_package {
         Some(package) => package.to_str().context("Invalid client package")?,
         None => "",
@@ -121,11 +127,10 @@ async fn fetch_public_key(
         .context("Failed to create accounts client")?
         .get_session_validity()
         .await
-        .context("Failed to look up public key")?;
-    let keys = session
+        .context("Failed to look up keys")?;
+    session
         .key_attributes
-        .ok_or_else(|| report!("User has not set up their keys"))?;
-    Ok(keys.public_key)
+        .ok_or_else(|| report!("User has not set up their keys"))
 }
 
 #[cfg(test)]
@@ -179,6 +184,11 @@ mod tests {
                         "secretKeyDecryptionNonce": "",
                         "memLimit": 1,
                         "opsLimit": 1,
+                        "pqKeyAttributes": (id == 2).then(|| json!({
+                            "publicKey": "pq-key",
+                            "encryptedSecretKey": "",
+                            "secretKeyDecryptionNonce": "",
+                        })),
                     },
                 }),
             }))
@@ -207,8 +217,10 @@ mod tests {
         for _ in 0..2 {
             for (token, id) in [("a", 1), ("b", 2)] {
                 let user = users.get(&http, &url, &headers(token)).await.unwrap();
-                let public_key = format!("key-{id}");
-                assert_eq!(user, User { id, public_key });
+                assert_eq!(user.id, id);
+                assert_eq!(user.public_key, format!("key-{id}"));
+                // Only "b" has one
+                assert_eq!(user.pq_public_key, (id == 2).then(|| "pq-key".into()));
             }
         }
         // ID and public key for both users
