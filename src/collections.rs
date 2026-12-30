@@ -200,10 +200,12 @@ pub async fn diff(
     .await
     .map_err(|_| StatusCode::BAD_REQUEST)?;
 
-    app_files(&external_album, &mut external_diff.diff).map_err(|err| {
-        tracing::error!(%err, album = external_album.id, "could not convert files");
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
+    app_files(&s, &external_album, &user, &mut external_diff.diff)
+        .await
+        .map_err(|err| {
+            tracing::error!(%err, album = external_album.id, "could not convert files");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
 
     // The mobile app needs the content type that this sets
     Ok(Json(external_diff).into_response())
@@ -422,6 +424,13 @@ fn uploader_name(file: &File, collection_key: &Key) -> Result<Option<String>, Re
         .filter(|name| !name.is_empty()))
 }
 
+fn is_ignored(name: &str, ignored: &[String]) -> bool {
+    let name = name.to_lowercase();
+    ignored
+        .iter()
+        .any(|other| other.trim().to_lowercase() == name)
+}
+
 fn logged_uploader_name(
     album: &ExternalAlbum,
     file: &File,
@@ -521,13 +530,21 @@ impl Uploaders {
 }
 
 /// Makes the files look like they're from the app's own server: replaces the
-/// IDs and sets the uploaders as owners.
-fn app_files(album: &ExternalAlbum, files: &mut [File]) -> Result<(), Report> {
+/// IDs, sets the uploaders as owners, and hides files of ignored uploaders.
+async fn app_files(
+    s: &AppState,
+    album: &ExternalAlbum,
+    user: &User,
+    files: &mut [File],
+) -> Result<(), Report> {
     let collection_key = parse_collection_key(&album.link.collection_key)?;
+    let ignored = s.db.ignored_uploaders(user.id).await?;
     let host = api_host(album)?;
 
     for file in files {
         let name = logged_uploader_name(album, file, &collection_key);
+        // Not left out, because the apps stop at an empty page
+        file.is_deleted |= name.as_ref().is_some_and(|name| is_ignored(name, &ignored));
         file.owner_id = name.map_or(EXTERNAL_ID_BASE, |name| {
             uploader_id(&uploader_email(&name, &host))
         });
@@ -618,11 +635,13 @@ async fn app_collection(
         Ok(Err(err)) => tracing::warn!(%err, album = album.id, "could not get uploaders"),
         Err(_) => tracing::warn!(album = album.id, "getting uploaders timed out"),
     }
+    let ignored = s.db.ignored_uploaders(user.id).await?;
     let sharees: Vec<_> = s
         .uploaders
         .known(album.id)
         .names
         .iter()
+        .filter(|name| !is_ignored(name, &ignored))
         .map(|name| {
             let email = uploader_email(name, &host);
             json!({ "id": uploader_id(&email), "email": email, "role": "VIEWER" })
@@ -733,6 +752,9 @@ mod tests {
                 (EXTERNAL_ID_BASE + 1..1 << 53).contains(&uploader_id(&n.to_string()))
             })
         );
+
+        let ignored = ["Max ".to_owned()];
+        assert!(is_ignored("max", &ignored) && !is_ignored("Maxi", &ignored));
     }
 
     #[test]

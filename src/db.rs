@@ -18,6 +18,13 @@ CREATE TABLE IF NOT EXISTS external_albums (
     collection_key    TEXT    NOT NULL,
     UNIQUE (user_id, api_url, access_token)
 ) STRICT;
+
+-- Names a user uploads with. Their photos are hidden from that user.
+CREATE TABLE IF NOT EXISTS ignored_uploaders (
+    user_id           INTEGER NOT NULL,
+    name              TEXT    NOT NULL,
+    PRIMARY KEY (user_id, name)
+) STRICT;
 ";
 
 impl ExternalAlbum {
@@ -99,6 +106,15 @@ impl Database {
         .await
     }
 
+    pub async fn ignored_uploaders(&self, user_id: i64) -> Result<Vec<String>, Report> {
+        self.call(move |conn| {
+            conn.prepare_cached("SELECT name FROM ignored_uploaders WHERE user_id = ?1")?
+                .query_map([user_id], |row| row.get(0))?
+                .collect()
+        })
+        .await
+    }
+
     /// rusqlite is blocking, so run queries off the async worker threads.
     async fn call<T: Send + 'static>(
         &self,
@@ -152,6 +168,16 @@ mod tests {
         assert!(db.external_album(7, album.id).await.unwrap() == Some(album.clone()));
         assert!(db.external_album(8, album.id).await.unwrap().is_none());
         assert!(db.external_album(7, album.id + 1).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn ignored_uploaders_are_per_user() {
+        let db = database();
+        db.call(|conn| conn.execute("INSERT INTO ignored_uploaders VALUES (1, 'Max')", []))
+            .await
+            .unwrap();
+        assert_eq!(db.ignored_uploaders(1).await.unwrap(), ["Max"]);
+        assert!(db.ignored_uploaders(2).await.unwrap().is_empty());
     }
 
     #[tokio::test]
