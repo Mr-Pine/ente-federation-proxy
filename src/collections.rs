@@ -186,9 +186,8 @@ pub async fn diff(
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     }
 
-    let response_data =
-        serde_json::to_string(&external_diff).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(Response::new(Body::from(response_data)))
+    // The mobile app needs the content type that this sets
+    Ok(Json(external_diff).into_response())
 }
 
 #[derive(serde::Deserialize)]
