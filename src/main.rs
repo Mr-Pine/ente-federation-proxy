@@ -52,6 +52,7 @@ struct AppState {
     upstream: String,
     db: Database,
     users: Users,
+    uploaders: collections::Uploaders,
 }
 
 impl AppState {
@@ -138,6 +139,7 @@ async fn main() -> Result<(), Report> {
             upstream: config.upstream_url,
             db,
             users: Users::default(),
+            uploaders: Default::default(),
         });
 
     let address = SocketAddr::from((cli.address, cli.port));

@@ -1,4 +1,8 @@
-use std::time::Duration;
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
 
 use axum::{
     Json,
@@ -84,9 +88,9 @@ pub async fn collections(
     // Load them in parallel, so that slow servers don't add up
     let mut tasks = JoinSet::new();
     for album in albums {
-        let (http, user, pq) = (s.ente_http.clone(), user.clone(), query.pq.accepted());
+        let (s, user, pq) = (s.clone(), user.clone(), query.pq.accepted());
         tasks.spawn(async move {
-            app_collection(&http, &album, &user, pq)
+            app_collection(&s, &album, &user, pq)
                 .await
                 .inspect_err(|err| tracing::error!(%err, id = album.id, "skipping external album"))
                 .ok()
@@ -144,7 +148,7 @@ pub async fn collection(
                 StatusCode::INTERNAL_SERVER_ERROR
             })?
             .ok_or(StatusCode::NOT_FOUND)?;
-    let collection = app_collection(&s.ente_http, &album, &user, pq.accepted())
+    let collection = app_collection(&s, &album, &user, pq.accepted())
         .await
         .map_err(|err| {
             tracing::error!(%err, id, "could not get external album");
@@ -196,12 +200,10 @@ pub async fn diff(
     .await
     .map_err(|_| StatusCode::BAD_REQUEST)?;
 
-    for file in &mut external_diff.diff {
-        file.collection_id = external_album.ente_id();
-        file.owner_id = EXTERNAL_ID_BASE;
-        file.id = encode_file_id(external_album.id, file.id)
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    }
+    app_files(&external_album, &mut external_diff.diff).map_err(|err| {
+        tracing::error!(%err, album = external_album.id, "could not convert files");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
 
     // The mobile app needs the content type that this sets
     Ok(Json(external_diff).into_response())
@@ -387,16 +389,161 @@ pub async fn put_file_data(
     passthrough(State(s), Request::from_parts(parts, Body::from(bytes))).await
 }
 
+fn parse_collection_key(collection_key: &str) -> Result<Key, Report> {
+    let key = bs58::decode(collection_key)
+        .into_vec()
+        .context("Invalid collection key")?;
+    Ok(Key::try_from_slice(&key).context("Collection key has wrong length")?)
+}
+
+/// The name someone entered when adding the file through the album's link. `None`
+/// for files from people with an account on the external server.
+fn uploader_name(file: &File, collection_key: &Key) -> Result<Option<String>, Report> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Metadata {
+        uploader_name: Option<String>,
+    }
+
+    let Some(metadata) = &file.pub_magic_metadata else {
+        return Ok(None);
+    };
+    let key = file
+        .open_key(collection_key)
+        .context("Could not open file key")?;
+    let metadata = metadata
+        .decrypt(&key)
+        .context("Could not decrypt file metadata")?;
+    let metadata: Metadata =
+        serde_json::from_slice(&metadata).context("Could not parse file metadata")?;
+    Ok(metadata
+        .uploader_name
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty()))
+}
+
+fn logged_uploader_name(
+    album: &ExternalAlbum,
+    file: &File,
+    collection_key: &Key,
+) -> Option<String> {
+    if file.is_deleted() {
+        return None;
+    }
+    uploader_name(file, collection_key).unwrap_or_else(|err| {
+        tracing::warn!(%err, album = album.id, file = file.id, "could not get uploader");
+        None
+    })
+}
+
+fn api_host(album: &ExternalAlbum) -> Result<String, Report> {
+    let url = reqwest::Url::parse(&album.link.api_url).context("Invalid API URL")?;
+    Ok(url.host_str().unwrap_or("unknown.invalid").to_owned())
+}
+
+/// The mobile app needs the @
+fn uploader_email(name: &str, host: &str) -> String {
+    format!("{name}@{host}")
+}
+
+/// ID of a made-up user. Apps store it, so it always has to be the same for the
+/// same uploader.
+fn uploader_id(email: &str) -> i64 {
+    let hash = ente_core::crypto::hash::sha256(email.as_bytes());
+    let hash = hash[..8]
+        .iter()
+        .fold(0, |id, byte| id << 8 | u64::from(*byte));
+    // 49 bits, to stay within JavaScript's safe integers. 0 is the album's owner.
+    EXTERNAL_ID_BASE + 1 + (hash >> 15) as i64
+}
+
+/// Names of the people who added files, by album ID. Only kept in memory.
+#[derive(Clone, Default)]
+pub struct Uploaders(Arc<Mutex<HashMap<i64, AlbumUploaders>>>);
+
+#[derive(Clone, Default)]
+struct AlbumUploaders {
+    names: BTreeSet<String>,
+    /// Files up to this time have been read
+    since: i64,
+    /// Update time of the album when all files had been read
+    complete_at: Option<i64>,
+}
+
+impl Uploaders {
+    fn known(&self, album_id: i64) -> AlbumUploaders {
+        let albums = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        albums.get(&album_id).cloned().unwrap_or_default()
+    }
+
+    fn save(&self, album_id: i64, uploaders: AlbumUploaders) {
+        let mut albums = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        albums.insert(album_id, uploaders);
+    }
+
+    /// Reads the files that changed since the last time.
+    async fn update(
+        &self,
+        http: &Http,
+        album: &ExternalAlbum,
+        updation_time: i64,
+    ) -> Result<(), Report> {
+        let mut uploaders = self.known(album.id);
+        if uploaders.complete_at == Some(updation_time) {
+            return Ok(());
+        }
+        let collection_key = parse_collection_key(&album.link.collection_key)?;
+        loop {
+            let page = external_collection_diff(
+                http,
+                &album.link.api_url,
+                &album.link.access_token,
+                uploaders.since,
+            )
+            .await?;
+            for file in &page.diff {
+                uploaders.since = uploaders.since.max(file.updation_time);
+                uploaders
+                    .names
+                    .extend(logged_uploader_name(album, file, &collection_key));
+            }
+            let done = !page.has_more || page.diff.is_empty();
+            if done {
+                uploaders.complete_at = Some(updation_time);
+            }
+            // After every page, so that a timeout doesn't lose the progress
+            self.save(album.id, uploaders.clone());
+            if done {
+                return Ok(());
+            }
+        }
+    }
+}
+
+/// Makes the files look like they're from the app's own server: replaces the
+/// IDs and sets the uploaders as owners.
+fn app_files(album: &ExternalAlbum, files: &mut [File]) -> Result<(), Report> {
+    let collection_key = parse_collection_key(&album.link.collection_key)?;
+    let host = api_host(album)?;
+
+    for file in files {
+        let name = logged_uploader_name(album, file, &collection_key);
+        file.owner_id = name.map_or(EXTERNAL_ID_BASE, |name| {
+            uploader_id(&uploader_email(&name, &host))
+        });
+        file.collection_id = album.ente_id();
+        file.id = encode_file_id(album.id, file.id)?;
+    }
+    Ok(())
+}
+
 fn seal_collection_key(
     collection_key: &str,
     user: &User,
     accepts_pq: bool,
     album_id: i64,
 ) -> Result<pq::SealedCopies, Report> {
-    let key = bs58::decode(collection_key)
-        .into_vec()
-        .context("Invalid collection key")?;
-    let key = Key::try_from_slice(&key).context("Collection key has wrong length")?;
+    let key = parse_collection_key(collection_key)?;
     let pq_public_key = user.pq_public_key.as_deref().filter(|_| accepts_pq);
     let recipient =
         pq::Recipient::new(&user.public_key, pq_public_key).context("Invalid public key")?;
@@ -426,20 +573,19 @@ fn public_api(http: &Http, api_url: &str, token: &str) -> Api {
 
 /// The external album as the app should see it.
 async fn app_collection(
-    http: &Http,
+    s: &AppState,
     album: &ExternalAlbum,
     user: &User,
     accepts_pq: bool,
 ) -> Result<Collection, Report> {
     let mut collection = timeout(
         EXTERNAL_TIMEOUT,
-        external_collection(http, &album.link.api_url, &album.link.access_token),
+        external_collection(&s.ente_http, &album.link.api_url, &album.link.access_token),
     )
     .await
     .context("External server timed out")??;
 
-    let api_url = reqwest::Url::parse(&album.link.api_url).context("Invalid API URL")?;
-    let host = api_url.host_str().unwrap_or("unknown.invalid");
+    let host = api_host(album)?;
     collection.id = album.ente_id();
     collection.owner = Owner {
         id: EXTERNAL_ID_BASE,
@@ -463,7 +609,26 @@ async fn app_collection(
     collection.kek_key_decryption_nonce = None;
     collection.pq_wrapped_encrypted_key = None;
 
-    collection.extra.insert("sharees".into(), json!([]));
+    // The apps look up the names of uploaders in the sharees
+    let update = s
+        .uploaders
+        .update(&s.ente_http, album, collection.updation_time);
+    match timeout(EXTERNAL_TIMEOUT, update).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => tracing::warn!(%err, album = album.id, "could not get uploaders"),
+        Err(_) => tracing::warn!(album = album.id, "getting uploaders timed out"),
+    }
+    let sharees: Vec<_> = s
+        .uploaders
+        .known(album.id)
+        .names
+        .iter()
+        .map(|name| {
+            let email = uploader_email(name, &host);
+            json!({ "id": uploader_id(&email), "email": email, "role": "VIEWER" })
+        })
+        .collect();
+    collection.extra.insert("sharees".into(), json!(sharees));
     collection.extra.insert("publicURLs".into(), json!([]));
     Ok(collection)
 }
@@ -527,6 +692,48 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn finds_uploader_names() {
+        use ente_core::crypto::{blob, secretbox};
+
+        let collection_key = Key::generate();
+        let file_key = Key::generate();
+        let file = |metadata: serde_json::Value| -> File {
+            let key = secretbox::encrypt(file_key.as_bytes(), &collection_key);
+            let metadata = blob::encrypt_json(&metadata, &file_key).unwrap();
+            serde_json::from_value(json!({
+                "id": 1, "collectionID": 1, "ownerID": 1, "updationTime": 1,
+                "isDeleted": false,
+                "encryptedKey": b64::encode(&key.encrypted_data),
+                "keyDecryptionNonce": b64::encode(key.nonce.as_bytes()),
+                "file": { "decryptionHeader": "" },
+                "metadata": { "decryptionHeader": "" },
+                "pubMagicMetadata": {
+                    "data": b64::encode(&metadata.encrypted_data),
+                    "header": b64::encode(metadata.decryption_header.as_bytes()),
+                },
+            }))
+            .unwrap()
+        };
+        let name = |metadata| uploader_name(&file(metadata), &collection_key).unwrap();
+
+        assert_eq!(
+            name(json!({ "uploaderName": " Anna " })).as_deref(),
+            Some("Anna")
+        );
+        assert_eq!(name(json!({ "uploaderName": "" })), None);
+        assert_eq!(name(json!({ "w": 1 })), None);
+        assert!(uploader_name(&file(json!({})), &Key::generate()).is_err());
+
+        // Must never change, see `uploader_id`
+        assert_eq!(uploader_id("Anna@api.example"), 8_414_481_605_523_995);
+        assert!(
+            (0..1000).all(|n| {
+                (EXTERNAL_ID_BASE + 1..1 << 53).contains(&uploader_id(&n.to_string()))
+            })
+        );
+    }
 
     #[test]
     fn seals_keys_for_the_app() {
